@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional
+from typing import Tuple, Any, Callable, Dict, List, Optional
 
 from . import constants as C
 from . import nic_payload as N
@@ -94,7 +94,7 @@ class Gsp:
     def cancel_irn(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
     def generate_ewb(self, payload: Dict[str, Any], with_irn: bool) -> Dict[str, Any]: ...
     def get_ewb(self, ewb_no: str) -> Dict[str, Any]: ...
-    def find_ewb(self, doc_no: str, doc_date: date, from_gstin: str) -> Optional[Dict[str, Any]]: ...
+    def find_ewb(self, doc_no: str, doc_date: date, from_gstin: str, exclude: Tuple[str, ...] = ()) -> Optional[Dict[str, Any]]: ...
     def cancel_ewb(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
     def update_vehicle(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
     def update_transporter(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -519,8 +519,8 @@ class GstApi:
             st = existing.get("processing_status")
             if st == C.ST_GENERATED:
                 return self._env(rid, True, C.ST_GENERATED, ref, data=self._ewb_data(existing), message="Already generated. The existing result is returned; nothing was sent.")
-            if st == C.ST_CANCELLED:
-                return self._env(rid, False, C.ST_CANCELLED, ref, message="The e-Way Bill was cancelled. Generate a new one with a different document/transport reference as per GST rules.")
+            # ST_CANCELLED: the cancelled e-Way Bill is void and a new one may be generated for the same document. The cancelled number
+            # stays on the cancellation record and is never reported again (see _reconcile_ewb).
             if st in (C.ST_PROCESSING, C.ST_VALIDATING, C.ST_PENDING) and existing.get("locked_until") and existing["locked_until"] > self.now():
                 return self._env(rid, False, C.ST_PROCESSING, ref, message="This document is currently being processed. Nothing was sent.")
             if st == C.ST_UNKNOWN or st in (C.ST_PROCESSING, C.ST_VALIDATING, C.ST_PENDING):
@@ -529,7 +529,8 @@ class GstApi:
             fields = self._base_fields(inv, ref, C.OP_EWAYBILL, rhash, rid)
             if not self.store.create(ref, fields):
                 return self._env(rid, False, C.ST_PROCESSING, ref, message="Another request for this document is already being processed.")
-        self.store.update(ref, processing_status=C.ST_PROCESSING, request_hash=rhash, request_id=rid, locked_until=self.now() + timedelta(seconds=self.LOCK_SECONDS), error_code="", error_message="")
+        self.store.update(ref, processing_status=C.ST_PROCESSING, request_hash=rhash, request_id=rid, locked_until=self.now() + timedelta(seconds=self.LOCK_SECONDS), error_code="", error_message="",
+                          ewaybill_number="", ewaybill_date=None, ewaybill_validity=None)       # a cancelled predecessor's number must never come back
         try:
             res = self.gsp_factory(profile.seller_gstin).generate_ewb(payload, with_irn)
         except GspUncertain as e:
@@ -559,11 +560,13 @@ class GstApi:
     def _reconcile_ewb(self, rec: Dict[str, Any], ref: str, rid: str, profile: Profile, inv: Invoice) -> Dict[str, Any]:
         """Look the e-Way Bill up (by document number/date at the portal) before anything else; only 'not found' makes a new attempt possible."""
         try:
-            found = self.gsp_factory(profile.seller_gstin).find_ewb(inv.document_number, inv.document_date, inv.seller.gstin)
+            cancel_ref = make_reference(inv.integration_id, inv.sap_database, inv.object_type, inv.doc_entry, C.OP_EWAYBILL_CANCEL)
+            cancelled = text((self.store.get(cancel_ref) or {}).get("ewaybill_number"))
+            found = self.gsp_factory(profile.seller_gstin).find_ewb(inv.document_number, inv.document_date, inv.seller.gstin, exclude=(cancelled,) if cancelled else ())
         except (GspUncertain, GspRejected) as e:
             self.store.update(ref, processing_status=C.ST_UNKNOWN, locked_until=None)
             return self._env(rid, False, C.ST_UNKNOWN, ref, message=f"Reconciliation could not reach the e-Way Bill system ({e}). Still unknown.")
-        if found and found.get("ewb_no"):
+        if found and found.get("ewb_no") and (not cancelled or text(found.get("ewb_no")) != cancelled):
             return self._finish_ewb(ref, rid, found, ["Reconciled: an e-Way Bill already existed at the portal."])
         self.store.update(ref, processing_status=C.ST_FAILED, error_code="NOT_FOUND", error_message="Reconciled: no e-Way Bill exists at the portal; it can be generated again.", locked_until=None)
         return self._env(rid, False, C.ST_FAILED, ref, message="Reconciled: no e-Way Bill exists at the portal. You can generate it again.")
@@ -625,7 +628,8 @@ class GstApi:
             if not self.store.create(ref, fields):
                 return self._env(rid, False, C.ST_PROCESSING, ref, message="A cancellation is already in progress.")
         else:
-            self.store.update(ref, processing_status=C.ST_PROCESSING, locked_until=self.now() + timedelta(seconds=self.LOCK_SECONDS), request_id=rid)
+            # an earlier cancellation record of a replaced e-Way Bill: it now describes this one
+            self.store.update(ref, processing_status=C.ST_PROCESSING, locked_until=self.now() + timedelta(seconds=self.LOCK_SECONDS), request_id=rid, ewaybill_number=rec["ewaybill_number"])
         gsp = self.gsp_factory(profile.seller_gstin)
         uncertain = False
         try:

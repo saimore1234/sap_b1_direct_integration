@@ -428,6 +428,30 @@ class EWayBillTests(Base):
         self.api.cancel_e_waybill({**req(), "reason": "Data Entry Mistake"})
         self.assertEqual(self.calls.count("cancel_ewb"), 1)                                   # already cancelled: no second request
 
+    def test_new_ewb_can_be_generated_after_cancellation(self):
+        first = self.api.generate_e_waybill(req())["data"]["ewb_no"]
+        self.assertTrue(self.api.cancel_e_waybill({**req(), "reason": "Data Entry Mistake"})["ok"])
+        again = self.api.generate_e_waybill(req())
+        self.assertTrue(again["ok"], again); self.assertNotEqual(again["data"]["ewb_no"], first)
+        self.assertEqual(self.api.get_e_waybill_status(req())["data"]["ewb_no"], again["data"]["ewb_no"])
+        self.calls.clear()
+        dup = self.api.generate_e_waybill(req())                                               # the new one is active: no third
+        self.assertEqual(dup["data"]["ewb_no"], again["data"]["ewb_no"]); self.assertEqual(self.calls, [])
+        c = self.api.cancel_e_waybill({**req(), "reason": "Data Entry Mistake"})              # and it can itself be cancelled
+        self.assertTrue(c["ok"], c); self.assertEqual(self.store.get(c["reference"])["ewaybill_number"], again["data"]["ewb_no"])
+
+    def test_after_cancellation_an_unanswered_retry_never_reports_the_cancelled_number(self):
+        first = self.api.generate_e_waybill(req())["data"]["ewb_no"]
+        self.api.cancel_e_waybill({**req(), "reason": "Data Entry Mistake"})
+        self.gsp.behaviour["timeout_before"] = True
+        self.assertEqual(self.api.generate_e_waybill(req())["status"], C.ST_UNKNOWN)
+        self.gsp.behaviour.clear()
+        r = self.api.generate_e_waybill(req())                                                 # reconciles first
+        self.assertFalse(r["ok"]); self.assertIn("no e-Way Bill exists", r["message"])
+        self.assertNotEqual(self.store.get(r["reference"])["processing_status"], C.ST_GENERATED)
+        ok = self.api.generate_e_waybill(req())
+        self.assertTrue(ok["ok"]); self.assertNotEqual(ok["data"]["ewb_no"], first)
+
     def test_cancel_ewb_window_and_unconfirmed(self):
         gen = self.api.generate_e_waybill(req())
         self.gsp.behaviour["cancel_noop"] = True

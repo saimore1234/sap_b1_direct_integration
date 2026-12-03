@@ -167,6 +167,9 @@ class FakeGsp(Gsp):
         if b.get("timeout_before"):
             raise GspUncertain("timeout")
         rec = FakeGsp.ewb_registry.get(doc_no)
+        if rec is not None and rec["status"] == "CNL":                 # like NIC: a cancelled one is kept, a new number is issued
+            FakeGsp.ewb_registry[doc_no + "#cancelled#" + rec["ewb_no"]] = rec
+            rec = None
         if rec is None:
             n = len(FakeGsp.ewb_registry) + 1
             rec = {"ewb_no": str(341000000000 + n), "ewb_date": "2026-11-09 11:00:00", "ewb_valid": "" if b.get("part_a") else "2026-11-10 23:59:00", "status": "ACT", "vehicle_no": payload.get("vehicleNo") or payload.get("VehNo"), "docNo": doc_no}
@@ -184,12 +187,14 @@ class FakeGsp(Gsp):
                 return dict(rec)
         raise GspRejected("not found", code="320")
 
-    def find_ewb(self, doc_no, doc_date, from_gstin):
+    def find_ewb(self, doc_no, doc_date, from_gstin, exclude=()):
         self.calls.append("find_ewb")
         if self.behaviour.get("status_timeout"):
             raise GspUncertain("timeout")
-        rec = FakeGsp.ewb_registry.get(doc_no)
-        return dict(rec) if rec else None
+        for rec in FakeGsp.ewb_registry.values():
+            if rec["docNo"] == doc_no and rec["status"] != "CNL" and rec["ewb_no"] not in exclude:
+                return dict(rec)
+        return None
 
     def cancel_ewb(self, payload):
         self.calls.append("cancel_ewb")

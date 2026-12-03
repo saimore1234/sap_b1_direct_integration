@@ -160,13 +160,16 @@ class IndiaComplianceAdapter(Gsp):
         return {"ewb_no": res.get("ewbNo"), "status": status, "vehicle_no": res.get("vehicleNo") or _latest_vehicle(res), "ewb_valid": res.get("validUpto"),
                 "ewb_date": res.get("ewayBillDate")}
 
-    def find_ewb(self, doc_no: str, doc_date: date, from_gstin: str) -> Optional[Dict[str, Any]]:
+    def find_ewb(self, doc_no: str, doc_date: date, from_gstin: str, exclude=()) -> Optional[Dict[str, Any]]:
         try:
             res = self._ewb().get_e_waybills_by_date(doc_date.strftime("%d/%m/%Y"))
         except Exception as e:
             _classify(e)
         rows = res if isinstance(res, list) else (res.get("data") if hasattr(res, "get") else None) or []
         for r in rows:
+            no = str(r.get("ewbNo") or r.get("ewayBillNo") or "")
+            if str(r.get("status") or "").upper() in ("CNL", "CANCELLED") or no in exclude:      # a cancelled e-Way Bill is never the answer
+                continue
             if str(r.get("docNo")) == doc_no and (not r.get("fromGstin") or r.get("fromGstin") == from_gstin):
                 return {"ewb_no": r.get("ewbNo") or r.get("ewayBillNo"), "ewb_date": r.get("ewayBillDate"), "ewb_valid": r.get("validUpto")}
         return None
